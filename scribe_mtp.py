@@ -180,123 +180,114 @@ def sync_from_device(staging_dir, name_filter=None, include_standalone_notebooks
     docs_staging = staging / 'documents'
     nb_staging = staging / '.notebooks'
 
-    # Phase 1: walk the whole documents/ tree for .sdr folders (+ sibling
-    # .kfx files). Send-to-Kindle content lives in Downloads/Items*, but
-    # users also keep USB-copied documents elsewhere under documents/.
-    # The personal-document ID pattern filters out everything else
-    # (store books, sideloaded ebook sidecars, legacy .pds/.pdt PDFs).
-    skip_dirs = {'dictionaries', '.cache', '.kindle'}
+    # Stage file-by-file, rather than relying on asynchronous folder copies.
+    # Colorsoft uses both ordinary filenames and device-generated identifiers.
+    import shutil
+    import tempfile
 
-    def _doc_folders(folder, rel='', depth=0):
-        yield folder, rel
-        if depth >= 3:
+    def copy_fresh(item, dest):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        # Always refresh mutable files. Stage into a short empty folder so
+        # Shell cannot silently keep a stale destination or truncate long paths.
+        try:
+            expected = int(item.Size)
+        except (TypeError, ValueError, AttributeError):
+            expected = None
+        if expected == 0 and item.Name in ('actions.log', 'nbk-journal'):
+            (dest / item.Name).write_bytes(b'')
+            return True
+        if expected == 0:
+            expected = None  # Some Shell providers return zero for unknown sizes.
+        with tempfile.TemporaryDirectory(prefix='mtp_') as tmp:
+            ns = shell.NameSpace(tmp)
+            if ns is None:
+                raise RuntimeError('Cannot open temporary MTP folder')
+            ns.CopyHere(item, COPY_FLAGS)
+            src = Path(tmp) / item.Name
+            last, stable = -1, 0
+            for _ in range(240):
+                if src.is_file():
+                    size = src.stat().st_size
+                    stable = stable + 1 if size == last else 0
+                    last = size
+                    if size > 0 and stable >= 2 and (expected is None or size == expected):
+                        target = dest / item.Name
+                        pending = target.with_name(target.name + '.sync-tmp')
+                        shutil.copyfile(src, pending)
+                        os.replace(pending, target)
+                        return True
+                time.sleep(.5)
+        raise RuntimeError(f'MTP copy did not complete: {item.Name}')
+
+    skip_dirs = {'dictionaries', '.cache', '.kindle', '.backups', 'clipboard'}
+
+    def walk(folder, dest, depth=0):
+        if depth > 12:
             return
-        for child in folder.GetFolder.Items():
-            if (child.IsFolder and not child.Name.endswith('.sdr')
-                    and child.Name not in skip_dirs):
-                child_rel = f"{rel}/{child.Name}" if rel else child.Name
-                yield from _doc_folders(child, child_rel, depth + 1)
-
-    doc_items = []
-    kfx_by_asin = {}
-    for folder, rel in _doc_folders(documents_folder):
         for item in folder.GetFolder.Items():
-            asin_m = ASIN_RE.search(item.Name)
-            if not asin_m:
-                continue
-            asin = asin_m.group(1)
+            name = item.Name
+            lower = name.lower()
+            if item.IsFolder:
+                if lower not in skip_dirs and not lower.endswith('.sdr'):
+                    yield from walk(item, dest / name, depth + 1)
+            elif lower.endswith(('.kfx', '.pdf')) and (not name_filter or name_filter.casefold() in lower):
+                yield item, folder, dest
 
-            if item.IsFolder and item.Name.endswith('.sdr'):
-                # Check if it has a .yjr file
-                has_yjr = any(c.Name.endswith('.yjr') for c in item.GetFolder.Items())
-                if not has_yjr:
-                    continue
+    def copy_sidecar(folder, dest, depth=0):
+        if depth > 8:
+            return
+        for item in folder.GetFolder.Items():
+            if item.IsFolder:
+                if item.Name.lower() not in ('assets', 'data', 'res', '.cache'):
+                    copy_sidecar(item, dest / item.Name, depth + 1)
+            elif item.Name.lower().endswith(('.yjr', '.yjf')) or item.Name in ('book.kdf', 'ManifestFile'):
+                copy_fresh(item, dest)
+        # Preserve empty directory names used to associate notebooks.
+        dest.mkdir(parents=True, exist_ok=True)
 
-                doc_name = re.sub(r'\.pdf_[A-F0-9]{32}\.sdr$', '', item.Name)
-                doc_name = re.sub(r'_[A-F0-9]{32}\.sdr$', '', doc_name)
-
-                if name_filter and name_filter.lower() not in doc_name.lower():
-                    continue
-
-                doc_items.append({
-                    'sdr_item': item,
-                    'asin': asin,
-                    'doc_name': doc_name,
-                    'rel': rel,
-                })
-            elif not item.IsFolder and item.Name.endswith('.kfx'):
-                kfx_by_asin[(asin, rel)] = item
-
-    log.info(f"Found {len(doc_items)} annotated document(s) on device")
-
+    doc_items = list(walk(documents_folder, docs_staging))
     synced_asins = set()
-    for i, doc in enumerate(doc_items):
+    for i, (item, folder, dest) in enumerate(doc_items):
         if progress_callback:
-            progress_callback(f"Copying {doc['doc_name']}", i, len(doc_items))
+            progress_callback(f'Copying {item.Name}', i, len(doc_items))
+        copy_fresh(item, dest)
+        stem = Path(item.Name).stem.casefold()
+        for sibling in folder.GetFolder.Items():
+            sid = ASIN_RE.search(sibling.Name)
+            did = ASIN_RE.search(item.Name)
+            legacy_match = bool(sid and did and sid.group(1) == did.group(1) and sibling.Name.lower().endswith('.sdr'))
+            if sibling.IsFolder and (sibling.Name.casefold() in (stem + '.sdr', item.Name.casefold() + '.sdr') or legacy_match):
+                copy_sidecar(sibling, dest / sibling.Name)
+        synced_asins.add(str(dest / item.Name))
 
-        dest = str(docs_staging / doc['rel']) if doc['rel'] else str(docs_staging)
-        log.info(f"  [{i+1}/{len(doc_items)}] {doc['doc_name']}")
-
-        # Copy only the .yjr file(s) out of the .sdr folder. Some .sdr
-        # folders contain large assets/data subtrees that are not needed
-        # and can hang whole-folder MTP copies indefinitely.
-        sdr_dest = os.path.join(dest, doc['sdr_item'].Name)
-        yjr_items = [c for c in doc['sdr_item'].GetFolder.Items()
-                     if c.Name.endswith('.yjr')]
-        ok = all(_copy_item_to(shell, yjr, sdr_dest) for yjr in yjr_items)
-        if ok and yjr_items:
-            synced_asins.add(doc['asin'])
-        else:
-            log.warning(f"    Failed to copy .yjr for {doc['doc_name']}")
-            continue
-
-        # Copy .kfx file
-        kfx = kfx_by_asin.get((doc['asin'], doc['rel']))
-        if kfx:
-            _copy_item_to(shell, kfx, dest)
-
-    # Phase 2: Copy PDOC notebooks for synced documents
-    pdoc_copied = 0
+    pdoc_copied = standalone_copied = 0
     for item in notebooks_folder.GetFolder.Items():
-        if not item.IsFolder or '!!PDOC!!' not in item.Name:
+        if not item.IsFolder:
             continue
-        nb_asin = item.Name.split('!!')[0]
-        if nb_asin in synced_asins:
-            if progress_callback:
-                progress_callback(f"Copying notebook for {nb_asin[:16]}...",
-                                  pdoc_copied, len(synced_asins))
-            log.info(f"  Copying PDOC notebook: {item.Name}")
-            _copy_item_to(shell, item, str(nb_staging))
+        pdoc = '!!PDOC' in item.Name.upper()
+        standalone = bool(UUID_RE.fullmatch(item.Name.lower()) or item.Name.upper() == 'QUICKNOTES!!NOTEBOOK')
+        if not pdoc and not (standalone and include_standalone_notebooks):
+            continue
+        nbk = _find_child(item.GetFolder, 'nbk')
+        if nbk is None:
+            continue
+        if progress_callback:
+            progress_callback(f'Copying notebook {item.Name[:20]}', 0, 0)
+        for child in item.GetFolder.Items():
+            if not child.IsFolder and child.Name in ('nbk', 'nbk-journal', 'actions.log', 'metadata.json'):
+                copy_fresh(child, nb_staging / item.Name)
+        if pdoc:
             pdoc_copied += 1
-
-    # Phase 3: Optionally copy standalone notebooks (+ their thumbnails)
-    standalone_copied = 0
-    if include_standalone_notebooks:
-        standalone = [
-            item for item in notebooks_folder.GetFolder.Items()
-            if item.IsFolder and UUID_RE.match(item.Name)
-        ]
-        if name_filter:
-            log.info(f"Note: --filter doesn't apply to standalone notebooks (they have UUID names)")
-        log.info(f"Syncing {len(standalone)} standalone notebook(s)")
-        for i, item in enumerate(standalone):
-            if progress_callback:
-                progress_callback(f"Copying notebook {item.Name[:16]}...",
-                                  i, len(standalone))
-            _copy_item_to(shell, item, str(nb_staging))
+        else:
             standalone_copied += 1
 
+    if include_standalone_notebooks:
         thumbs = _find_child(notebooks_folder.GetFolder, 'thumbnails')
         if thumbs:
-            if progress_callback:
-                progress_callback("Copying notebook thumbnails...", 0, 0)
-            thumb_staging = str(nb_staging / 'thumbnails')
-            copied = sum(
-                1 for t in thumbs.GetFolder.Items()
-                if not t.IsFolder and t.Name.lower().endswith('.png')
-                and _copy_item_to(shell, t, thumb_staging)
-            )
-            log.info(f"Synced {copied} notebook thumbnail(s)")
+            for item in thumbs.GetFolder.Items():
+                if not item.IsFolder and item.Name.lower().endswith('.png'):
+                    copy_fresh(item, nb_staging / 'thumbnails')
 
     # Phase 4: Optionally copy screenshots
     screenshots_copied = 0

@@ -716,7 +716,7 @@ def find_kfx_for_asin(search_dirs, asin):
     return None
 
 
-def discover_documents(yjr_dir, notebooks_dir, name_filter=None):
+def _discover_legacy_documents(yjr_dir, notebooks_dir, name_filter=None):
     """Auto-discover annotated documents.
 
     The yjr_dir is searched recursively for .sdr/ folders with .yjr files.
@@ -783,6 +783,16 @@ def discover_documents(yjr_dir, notebooks_dir, name_filter=None):
 # Standalone notebook discovery & export
 # ---------------------------------------------------------------------------
 
+def discover_documents(yjr_dir, notebooks_dir, name_filter=None):
+    import colorsoft
+    legacy = _discover_legacy_documents(yjr_dir, notebooks_dir, name_filter)
+    # Preserve the original path for older, usable annotation journals.
+    mapped = [r for r in legacy if parse_yjr(r['yjr'])]
+    newer = colorsoft.discover(yjr_dir, notebooks_dir, name_filter, mapped)
+    replaced = {Path(r['kfx_path']).resolve() for r in newer}
+    return [r for r in legacy if Path(r['kfx_path']).resolve() not in replaced] + newer
+
+
 def discover_standalone_notebooks(notebooks_dir, name_filter=None):
     """Find standalone handwritten notebooks (UUID-named dirs, not PDOC overlays).
 
@@ -793,7 +803,7 @@ def discover_standalone_notebooks(notebooks_dir, name_filter=None):
         log.error(f"Notebooks directory not found: {notebooks_base}")
         return []
 
-    uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+    uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
     results = []
 
     for entry in sorted(notebooks_base.iterdir()):
@@ -801,7 +811,7 @@ def discover_standalone_notebooks(notebooks_dir, name_filter=None):
             continue
         if '!!PDOC!!' in entry.name:
             continue
-        if not uuid_re.match(entry.name):
+        if not (uuid_re.match(entry.name) or entry.name.upper() == 'QUICKNOTES!!NOTEBOOK'):
             continue
 
         nbk_file = entry / 'nbk'
@@ -809,7 +819,7 @@ def discover_standalone_notebooks(notebooks_dir, name_filter=None):
             continue
 
         # Try to extract a human-readable name from metadata, fall back to UUID
-        notebook_name = _get_notebook_name(entry) or entry.name
+        notebook_name = _get_notebook_name(entry) or ('Quick Notes' if entry.name.upper() == 'QUICKNOTES!!NOTEBOOK' else entry.name)
 
         if name_filter and name_filter.lower() not in notebook_name.lower():
             continue
@@ -1041,10 +1051,21 @@ def main():
     threading.Thread(target=_ticker, daemon=True).start()
 
     up_to_date = 0
+    failures = 0
     for doc in outer_bar:
         log.info(f"\n{'='*60}")
         log.info(f"Processing: {doc['name']}")
         out_path = annotated_dir / f"{doc['name']}.pdf"
+
+        if doc.get('colorsoft'):
+            import colorsoft
+            try:
+                records = colorsoft.export(doc, out_path)
+                all_records.append((doc['name'], records))
+            except Exception as e:
+                log.error('Failed: %s', e)
+                failures += 1
+            continue
 
         if not parse_yjr(str(doc['yjr'])):
             log.info("No annotations - skipping")
@@ -1067,6 +1088,7 @@ def main():
                 log.info(f"Extracted base PDF: {pdf_path} ({size_mb:.1f} MB)")
             except Exception as e:
                 log.error(f"Base PDF extraction failed: {e}")
+                failures += 1
                 continue
 
         ann_dir = None
@@ -1081,6 +1103,7 @@ def main():
             all_records.append((doc['name'], records))
         except Exception as e:
             log.error(f"Failed: {e}")
+            failures += 1
             import traceback
             traceback.print_exc()
 
@@ -1099,6 +1122,9 @@ def main():
         log.info(f"\n{'='*60}")
         nb_ok, nb_failed = run_notebook_export(notebooks_dir, None, output_dir)
         log.info(f"Notebooks: {nb_ok} exported, {nb_failed} failed.")
+        failures += nb_failed
+    if failures:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

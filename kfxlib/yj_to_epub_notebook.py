@@ -33,6 +33,14 @@ ORIGINAL_PEN = "original pen"
 PEN = "pen"
 PENCIL = "pencil"
 UNKNOWN = "unknown"
+SHADER = "shader"
+
+# Colorsoft indexed palette, calibrated from labeled strokes. RGB values are approximate.
+COLORSOFT_RGB = {
+    0: 0x000000, 1: 0x808080, 2: 0xDC2626, 3: 0xF97316,
+    4: 0xEAB308, 5: 0x16A34A, 7: 0x06B6D4, 8: 0x9333EA,
+    9: 0xEC4899, 10: 0x2563EB,
+}
 
 THICKNESS_NAME = ["fine", "thin", "medium", "thick", "heavy"]
 
@@ -270,8 +278,13 @@ class KFX_EPUB_Notebook(object):
             bound_width = nmdl_stroke_bounds[2] - nmdl_stroke_bounds[0]
             bound_height = nmdl_stroke_bounds[3] - nmdl_stroke_bounds[1]
 
-            if nmdl_color != 0:
-                log.error("Unexpected color %d" % nmdl_color)
+            if nmdl_color == 9 and nmdl_brush_type in (0, 5, 6, 7):
+                nmdl_color = 0xF47DB6  # Lighter pink ink; highlighter and shader unchanged.
+            elif nmdl_color in COLORSOFT_RGB:
+                nmdl_color = COLORSOFT_RGB[nmdl_color]
+            elif nmdl_color is not None and 0 <= nmdl_color <= 255:
+                log.warning("Uncalibrated indexed color %d" % nmdl_color)
+                nmdl_color = 0
 
             opacity = 1.0
 
@@ -300,6 +313,9 @@ class KFX_EPUB_Notebook(object):
                 brush_name = FOUNTAIN_PEN
             elif nmdl_brush_type == 7:
                 brush_name = MARKER if variable_thickness else PEN
+            elif nmdl_brush_type == 9:
+                brush_name = SHADER
+                opacity = 0.29  # Estimated relative to black ink and local screen background.
             else:
                 log.error("Unexpected brush type %d" % nmdl_brush_type)
                 brush_name = UNKNOWN + str(nmdl_brush_type)
@@ -344,7 +360,7 @@ class KFX_EPUB_Notebook(object):
 
                 last_x, last_y = x, y
 
-            if opacity < 1.0:
+            if opacity < 1.0 and brush_name != SHADER:
                 svg_elem = parent
                 while svg_elem.tag != SVG:
                     svg_elem = svg_elem.parent
@@ -360,6 +376,12 @@ class KFX_EPUB_Notebook(object):
                 parent = opacity_group_elem
 
             group_elem = etree.SubElement(parent, "g")
+
+            # Composite each physical Shader stroke once, in its original
+            # drawing order. Separate strokes can darken at intersections;
+            # overlapping path segments inside a stroke do not.
+            if brush_name == SHADER:
+                group_elem.set("opacity", "%1.2f" % opacity)
 
             if location_id:
                 group_elem.set("id", location_id)

@@ -40,6 +40,7 @@ from flask import (Flask, abort, jsonify, render_template_string, request,
 
 import nbk_to_pdf
 import scribe_annotate
+import colorsoft
 
 app = Flask(__name__)
 log = logging.getLogger(__name__)
@@ -114,6 +115,8 @@ def _issue_date_filler():
             cache = _load_names(ISSUE_DATES_PATH)
             for rec in _document_records():
                 kfx = rec["kfx_path"]
+                if Path(kfx).suffix.lower() != ".kfx":
+                    continue
                 try:
                     mtime = Path(kfx).stat().st_mtime
                 except OSError:
@@ -256,6 +259,33 @@ def _doc_cache_key(yjr: Path, kfx_path) -> str:
     return "-".join(parts)
 
 
+def _record_cache_key(rec):
+    if rec.get("colorsoft"):
+        return colorsoft.cache_key(rec)
+    return _doc_cache_key(Path(rec["yjr"]), rec["kfx_path"]) + repr(colorsoft.file_key(Path(rec["notebook"]) / "nbk")) + "-colorsoft-v1"
+
+
+def _colorsoft_count(rec):
+    # The list shows ink sections until the mapping has been confirmed.
+    try:
+        with _convert_lock:
+            count, sections = colorsoft.plan(rec)
+        assigned = {s['page'] for s in sections if s['page']}
+        return len(assigned) + sum(s['page'] is None for s in sections)
+    except Exception:
+        log.exception("Could not count ink sections")
+        return 0
+
+
+def _colorsoft_pending(rec):
+    try:
+        with _convert_lock:
+            _, sections = colorsoft.plan(rec)
+        return any(s['page'] is None for s in sections)
+    except Exception:
+        return True
+
+
 def _document_records() -> list[dict]:
     """Raw discovery records (yjr/notebook/kfx paths) from the shared pipeline."""
     if not _docs_dir().exists() or not _notebooks_dir().exists():
@@ -291,7 +321,7 @@ def discover_document_items() -> list[dict]:
         if exported:
             try:
                 meta = json.loads((doc_cache / "meta.json").read_text())
-                stale = meta.get("key") != _doc_cache_key(yjr, rec["kfx_path"])
+                stale = meta.get("key") != (_record_cache_key(rec))
             except (OSError, json.JSONDecodeError):
                 stale = True
 
@@ -305,8 +335,10 @@ def discover_document_items() -> list[dict]:
             "custom_name": bool(custom),
             "asin": rec["asin"],
             "path": str(yjr),
-            "annotated_pages": _annotated_pages(yjr, rec["cache_path"]),
-            "format": fmt_m.group(1).upper() if fmt_m else "DOC",
+            "annotated_pages": _colorsoft_count(rec) if rec.get("colorsoft") else _annotated_pages(yjr, rec["cache_path"]),
+            "page_assignment": bool(rec.get("colorsoft")),
+            "mapping_pending": _colorsoft_pending(rec) if rec.get("colorsoft") else False,
+            "format": Path(rec["source"]).suffix[1:].upper() if rec.get("colorsoft") else (fmt_m.group(1).upper() if fmt_m else "DOC"),
             "size_mb": size_mb,
             "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
             "has_cover": (doc_cache / "page_0000.jpg").exists(),
@@ -326,7 +358,7 @@ def discover_notebook_items() -> list[dict]:
         return items
     names = _load_names()
     for entry in sorted(base.iterdir()):
-        if not entry.is_dir() or not UUID_RE.match(entry.name):
+        if not entry.is_dir() or not colorsoft.standalone_name(entry.name):
             continue
         nbk = entry / "nbk"
         if not nbk.exists():
@@ -340,7 +372,7 @@ def discover_notebook_items() -> list[dict]:
         items.append({
             "kind": "notebook",
             "id": _stable_id(nbk),
-            "name": custom or entry.name,
+            "name": custom or ("Quick Notes" if entry.name.upper() == "QUICKNOTES!!NOTEBOOK" else scribe_annotate._get_notebook_name(entry) or entry.name),
             "custom_name": bool(custom),
             "uuid": entry.name,
             "path": str(nbk),
@@ -429,11 +461,13 @@ def _ensure_notebook_pdf(item: dict) -> Path:
     if pdf_path.exists() and meta_path.exists():
         try:
             meta = json.loads(meta_path.read_text())
-            if meta.get("mtime") == mtime and meta.get("ok"):
+            if meta.get("mtime") == mtime and meta.get("ok") and meta.get("decoder") == "colorsoft-v1":
                 return pdf_path
         except Exception:
             pass
 
+    for f in nb_cache.glob("page_*.jpg"):
+        f.unlink()
     log.info("Converting notebook %s -> %s", src, pdf_path)
     with _convert_lock:
         _convert_state.update(id=item["id"], message="Rendering notebook pages…")
@@ -449,7 +483,7 @@ def _ensure_notebook_pdf(item: dict) -> Path:
             _convert_state.update(id=None, message="")
 
     meta_path.write_text(json.dumps({"mtime": mtime, "ok": True,
-                                     "pages": result.get("pages", 0)}))
+                                     "pages": result.get("pages", 0), "decoder": "colorsoft-v1"}))
     return pdf_path
 
 
@@ -470,7 +504,7 @@ def _ensure_document_pdf(item: dict) -> Path:
     meta_path = doc_cache / "meta.json"
 
     yjr = Path(rec["yjr"])
-    cache_key = _doc_cache_key(yjr, rec["kfx_path"])
+    cache_key = _record_cache_key(rec)
 
     if pdf_path.exists() and meta_path.exists():
         try:
@@ -479,6 +513,18 @@ def _ensure_document_pdf(item: dict) -> Path:
                 return pdf_path
         except Exception:
             pass
+
+    if rec.get("colorsoft"):
+        with _convert_lock:
+            _convert_state.update(id=item["id"], message="Overlaying Colorsoft handwriting…")
+            try:
+                colorsoft.export(rec, pdf_path)
+                for f in doc_cache.glob("page_*.jpg"):
+                    f.unlink()
+                meta_path.write_text(json.dumps({"key": cache_key, "ok": True}))
+            finally:
+                _convert_state.update(id=None, message="")
+        return pdf_path
 
     if not rec["kfx_path"]:
         raise RuntimeError(
@@ -520,6 +566,8 @@ def _ensure_document_pdf(item: dict) -> Path:
         finally:
             _convert_state.update(id=None, message="")
 
+    for f in doc_cache.glob("page_*.jpg"):
+        f.unlink()
     meta_path.write_text(json.dumps({"key": cache_key, "ok": True}))
     return pdf_path
 
@@ -653,6 +701,53 @@ def api_status():
 
 # ── Routes: readers ──────────────────────────────────────────────────────────
 
+def _colorsoft_record(item_id):
+    return next((r for r in _document_records() if r.get('colorsoft') and _stable_id(Path(r['source'])) == item_id), None)
+
+
+@app.route('/api/page_mapping/<item_id>', methods=['GET', 'POST'])
+def api_page_mapping(item_id):
+    import base64
+    import cairosvg
+    rec = _colorsoft_record(item_id)
+    if rec is None:
+        abort(404)
+    with _convert_lock:
+        count, sections = colorsoft.plan(rec)
+        if request.method == 'POST':
+            supplied = (request.get_json(silent=True) or {}).get('mapping')
+            ids = {x['id'] for x in sections}
+            if not isinstance(supplied, dict) or set(supplied) != ids or any(type(v) is not int or not 0 <= v <= count for v in supplied.values()):
+                return jsonify(error='Choose a page or Skip for each ink section.'), 400
+            maps = colorsoft.load_map()
+            maps[rec['asin']] = supplied
+            colorsoft.save_map(maps)
+            # Never serve stale previews after changing a page assignment.
+            doc_cache = CACHE_DIR / item_id
+            for f in [doc_cache / 'out.pdf', doc_cache / 'meta.json', *doc_cache.glob('page_*.jpg')]:
+                f.unlink(missing_ok=True)
+            return jsonify(ok=True)
+        result = []
+        for entry in sections:
+            png = cairosvg.svg2png(bytestring=entry['svg'], output_width=240)
+            result.append(dict(id=entry['id'], page=entry['page'], preview='data:image/png;base64,' + base64.b64encode(png).decode('ascii')))
+        return jsonify(page_count=count, sections=result)
+
+
+@app.route('/api/base_page/<item_id>/<int:page_number>')
+def api_base_page(item_id, page_number):
+    import fitz
+    rec = _colorsoft_record(item_id)
+    if rec is None:
+        abort(404)
+    with _convert_lock, fitz.open('pdf', colorsoft.base_pdf(rec)) as doc:
+        if not 1 <= page_number <= len(doc):
+            abort(404)
+        page = doc[page_number - 1]
+        pix = page.get_pixmap(matrix=fitz.Matrix(240/page.rect.width, 240/page.rect.width), alpha=False)
+        return send_file(io.BytesIO(pix.tobytes('png')), mimetype='image/png')
+
+
 @app.route("/api/document/<item_id>")
 def api_document(item_id):
     item = find_item(item_id)
@@ -661,6 +756,8 @@ def api_document(item_id):
     try:
         pdf_path = _ensure_document_pdf(item)
         page_files = _pdf_to_page_images(pdf_path, CACHE_DIR / item_id)
+    except colorsoft.MappingRequired as e:
+        return jsonify({**item, "error": str(e), "mapping_required": True}), 409
     except Exception as e:
         log.exception("Document export failed")
         return jsonify({"error": str(e), **item}), 500
@@ -2388,6 +2485,7 @@ function renderBadge(it) {
     const fmt = `<span class="nb-badge fmt">${escHtml(it.format || 'PDF')}</span>`;
     if (it.unsupported)
       return fmt + ' <span class="nb-badge unsupported">Unsupported</span>';
+    if (it.mapping_pending) return fmt + ' <span class="nb-badge">Assign pages</span>';
     const ann = it.annotated_pages
       ? ` <span class="nb-badge annotated">✏ Annotated</span>` : '';
     const upd = (it.exported && it.stale)
@@ -2559,6 +2657,7 @@ async function openItem(id) {
     if (currentItem?.id !== id) return;
     if (!r.ok) {
       const err = await r.json();
+      if (err.mapping_required) { await showPageMapping(it); return; }
       throw new Error(err.error || `HTTP ${r.status}`);
     }
     const data = await r.json();
@@ -2604,6 +2703,7 @@ function buildPagedReader(it, data) {
         <span style="cursor:pointer" title="Click to rename"
               onclick="renameItem('${it.id}')">${formatName(it)}</span>
         <em style="margin-left:8px">· ${totalPages} page${totalPages!==1?'s':''}</em>
+        ${it.page_assignment ? `<button class="btn-icon" onclick="showPageMapping(currentItem)">Assign pages</button>` : ''}
         ${it.kind === 'document' && it.annotated_pages
           ? `<span class="annotation-pill ok" title="Pages with handwriting baked into this PDF"><span>✏</span> ${it.annotated_pages} annotated page${it.annotated_pages!==1?'s':''}</span>`
           : ''}
@@ -3010,6 +3110,7 @@ function showPdfFallback(it, data) {
         <span style="cursor:pointer" title="Click to rename"
               onclick="renameItem('${it.id}')">${formatName(it)}</span>
         <em style="margin-left:8px">· PDF</em>
+        ${it.page_assignment ? `<button class="btn-icon" onclick="showPageMapping(currentItem)">Assign pages</button>` : ''}
         ${it.kind === 'document' && it.annotated_pages
           ? `<span class="annotation-pill ok" title="Pages with handwriting baked into this PDF"><span>✏</span> ${it.annotated_pages} annotated page${it.annotated_pages!==1?'s':''}</span>`
           : ''}
@@ -3030,6 +3131,39 @@ function showEmptyMessage(it) {
         It may be empty, or the format isn't fully supported yet.
       </div>
     </div>`;
+}
+
+async function showPageMapping(it) {
+  const r = await fetch(`/api/page_mapping/${it.id}`);
+  if (!r.ok) throw new Error('Could not load handwriting previews');
+  const data = await r.json();
+  if (currentItem?.id !== it.id) return;
+  const reader = document.getElementById('reader');
+  reader.innerHTML = `<div style="padding:20px;overflow:auto;max-height:85vh">
+    <h2>Assign handwriting to PDF pages</h2>
+    <p>The device did not expose a verified page anchor for each ink section. Select the corresponding page once, or Skip an obsolete/duplicate section. Your choices are saved locally.</p>
+    <p>${data.page_count} PDF pages · ${data.sections.length} non-empty ink sections</p>
+    <div id="mapping-cards"></div><button id="save-page-map" class="btn-icon">Save and export</button>
+    <p id="mapping-error" role="alert"></p></div>`;
+  const cards = reader.querySelector('#mapping-cards');
+  for (const [i, section] of data.sections.entries()) {
+    const card = document.createElement('div');
+    card.style.cssText = 'display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin:12px 0;padding:12px;border:1px solid #bbb;border-radius:8px';
+    card.innerHTML = `<div><p>Ink section ${i+1}</p><img width="180" style="background:white;border:1px solid #ddd" src="${section.preview}" alt="Handwriting preview"></div><div><label>PDF page <select class="page-map-select"><option value="">Choose…</option><option value="0">Skip</option>${Array.from({length:data.page_count},(_,j)=>`<option value="${j+1}">Page ${j+1}</option>`).join('')}</select></label><p><img class="base-preview" width="180" alt="Original page preview" style="background:white;display:none"></p></div>`;
+    const sel = card.querySelector('select');
+    const preview = card.querySelector('.base-preview');
+    const update = () => {if (Number(sel.value)>0) {preview.src=`/api/base_page/${it.id}/${sel.value}`;preview.style.display='block';} else {preview.style.display='none';}};
+    sel.value = section.page == null ? '' : String(section.page); sel.onchange=update;update();cards.appendChild(card);
+  }
+  reader.querySelector('#save-page-map').onclick = async () => {
+    const values = [...cards.querySelectorAll('select')].map(e=>e.value);
+    const error = reader.querySelector('#mapping-error');
+    if (values.some(v=>v==='')) {error.textContent='Select a page or Skip for every section.';return;}
+    const mapping = Object.fromEntries(data.sections.map((s,i)=>[s.id,Number(values[i])]));
+    const result = await fetch(`/api/page_mapping/${it.id}`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mapping})});
+    if (!result.ok) {error.textContent='Could not save page choices.';return;}
+    openItem(it.id);
+  };
 }
 
 function showError(it, msg) {

@@ -1,5 +1,7 @@
 # Kindle Scribe local export
 
+**Colorsoft compatibility preview:** see [the new setup, features and limitations](COLORSOFT.md). The original documentation below describes the upstream workflow; the preview also handles native PDFs and Quick Notes, refreshes ink on sync, and requests page assignment when new-format anchors are unavailable.
+
 Get your handwriting off a Kindle Scribe: overlay your pen annotations onto the PDFs you sent to the device, and export standalone notebooks as PDFs.
 
 ![Scribe Library web UI](docs/screenshot.png)
